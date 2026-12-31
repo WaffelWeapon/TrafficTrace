@@ -1,0 +1,29 @@
+# .NET build output
+[Bb]in/
+[Oo]bj/
+publish/
+TestResults/
+
+# Runtime SQLite databases, WAL/SHM journals, backups & icon cache
+[Ss]torage/
+[Dd]ata/*.db
+[Dd]ata/*.db-*
+[Dd]ata/icons/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.db.bak
+
+# IDE & editor files
+.vs/
+.vscode/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# OS & logs
+*.log
+Thumbs.db
+Desktop.ini

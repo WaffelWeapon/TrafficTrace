@@ -1,0 +1,132 @@
+name: Build, Test & Release Windows
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Restore dependencies
+        run: |
+          dotnet restore TrafficTrace.csproj
+          dotnet restore tests/TrafficTrace.Tests/TrafficTrace.Tests.csproj
+
+      - name: Build Release (warnings as errors)
+        run: |
+          dotnet build TrafficTrace.csproj -c Release --no-restore -warnaserror
+          dotnet build tests/TrafficTrace.Tests/TrafficTrace.Tests.csproj -c Release --no-restore -warnaserror
+
+      - name: Run automated unit & integration tests
+        run: dotnet run --project tests/TrafficTrace.Tests/TrafficTrace.Tests.csproj -c Release --no-build
+
+      - name: Resolve version & publish self-contained win-x64 release
+        shell: pwsh
+        run: |
+          $rawTag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "v1.0.0-ci-$($env:GITHUB_SHA.Substring(0, 7))" }
+          $appVer = if ($env:GITHUB_REF_TYPE -eq 'tag') { $rawTag.TrimStart('v') } else { "1.0.0" }
+          "RELEASE_TAG=$rawTag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "APP_VERSION=$appVer" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          dotnet publish TrafficTrace.csproj -c Release -r win-x64 --self-contained true -p:Version=$appVer -p:PublishReadyToRun=true -p:DebugType=none -p:DebugSymbols=false -o ./publish/TrafficTrace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -LiteralPath "./publish/TrafficTrace/arm64", "./publish/TrafficTrace/x86" -Recurse -Force -ErrorAction SilentlyContinue
+          Copy-Item "./LICENSE" "./publish/TrafficTrace/LICENSE.txt" -Force
+          Copy-Item "./THIRD-PARTY-NOTICES.txt" "./publish/TrafficTrace/THIRD-PARTY-NOTICES.txt" -Force
+
+      - name: Package portable ZIP
+        shell: pwsh
+        run: |
+          $zipName = "TrafficTrace-$($env:RELEASE_TAG)-win-x64-portable.zip"
+          Compress-Archive -Path "./publish/TrafficTrace/*" -DestinationPath "./publish/$zipName" -Force
+          "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build Windows Setup Installer (Inno Setup 6)
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler (ISCC.exe) not found."
+          }
+
+          & $iscc "/DAppVersion=$($env:APP_VERSION)" ".\installer\TrafficTrace.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $setupName = "TrafficTrace-Setup-v$($env:APP_VERSION)-win-x64.exe"
+          if (-not (Test-Path "./publish/$setupName")) {
+            throw "Expected installer not found: ./publish/$setupName"
+          }
+          "SETUP_NAME=$setupName" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Generate SHA-256 checksums
+        shell: pwsh
+        run: |
+          $files = @("./publish/$($env:SETUP_NAME)", "./publish/$($env:ZIP_NAME)")
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash.ToLowerInvariant()
+            "$h  $(Split-Path -Leaf $f)"
+          }
+          $lines | Out-File -FilePath "./publish/SHA256SUMS.txt" -Encoding ascii
+
+      - name: Upload Release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: TrafficTrace-win-x64-release
+          path: |
+            ./publish/TrafficTrace-Setup-*.exe
+            ./publish/TrafficTrace-*-portable.zip
+            ./publish/SHA256SUMS.txt
+          retention-days: 14
+
+      - name: Publish GitHub Release on v* tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $bt = [char]96
+          $lines = @(
+            "## TrafficTrace $($env:RELEASE_TAG) (Windows x64)",
+            "",
+            "**Eigenständig lauffähig (Self-Contained):** Keine separate .NET-Installation auf dem Ziel-PC erforderlich.",
+            "",
+            "### Downloads",
+            "- **$bt$($env:SETUP_NAME)$bt** *(empfohlen)* — Windows-Setup-Installer (installiert nach ${bt}C:\Program Files\TrafficTrace${bt}, richtet auf Wunsch stillen Autostart mit ETW-Rechten ein, trennt SQLite-Daten update-sicher unter ${bt}%LocalAppData%\TrafficTrace\storage${bt}).",
+            "- **$bt$($env:ZIP_NAME)$bt** — Portable Version ohne Installation (entpacken und ${bt}TrafficTrace.exe${bt} als Administrator starten).",
+            "- **${bt}SHA256SUMS.txt${bt}** — SHA-256-Prüfsummen beider Pakete.",
+            "",
+            "### Hinweis zu Windows SmartScreen",
+            "Da kostenlose Open-Source-Releases ohne kommerzielles Code-Signing-Zertifikat gebaut werden, zeigt Windows beim ersten Start ggf. SmartScreen an — einfach **Weitere Informationen → Trotzdem ausführen** wählen."
+          )
+          $lines -join "`n" | Set-Content -Path "./publish/RELEASE_NOTES.md" -Encoding utf8
+          $tag = "${{ github.ref_name }}"
+          gh release view "$tag" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload "$tag" "./publish/$($env:SETUP_NAME)" "./publish/$($env:ZIP_NAME)" "./publish/SHA256SUMS.txt" --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit "$tag" --title "TrafficTrace $tag" --notes-file "./publish/RELEASE_NOTES.md"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            gh release create "$tag" "./publish/$($env:SETUP_NAME)" "./publish/$($env:ZIP_NAME)" "./publish/SHA256SUMS.txt" --title "TrafficTrace $tag" --notes-file "./publish/RELEASE_NOTES.md"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
