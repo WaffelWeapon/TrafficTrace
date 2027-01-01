@@ -148,9 +148,11 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           $tag = $env:RELEASE_TAG
+          $repo = $env:GITHUB_REPOSITORY
           $setupFile = Get-ChildItem -Path "./release-assets" -Recurse -File -Filter "TrafficTrace-Setup-*.exe" | Select-Object -First 1
           $zipFile = Get-ChildItem -Path "./release-assets" -Recurse -File -Filter "TrafficTrace-*-portable.zip" | Select-Object -First 1
           $sumsFile = Get-ChildItem -Path "./release-assets" -Recurse -File -Filter "SHA256SUMS.txt" | Select-Object -First 1
@@ -174,6 +176,8 @@ jobs:
             "",
             "**Eigenständig lauffähig (Self-Contained):** Keine separate .NET-Installation auf dem Ziel-PC erforderlich.",
             "",
+            "Alle Neuerungen und Sicherheits-Details zu dieser Version stehen im [CHANGELOG.md](https://github.com/$repo/blob/$tag/CHANGELOG.md).",
+            "",
             "### Downloads",
             "- **$bt$($setupFile.Name)$bt** *(empfohlen)* — Windows-Setup-Installer (installiert nach ${bt}C:\Program Files\TrafficTrace${bt}, richtet auf Wunsch stillen Autostart mit ETW-Rechten ein, trennt SQLite-Daten update-sicher unter ${bt}%LocalAppData%\TrafficTrace\storage${bt}).",
             "- **$bt$($zipFile.Name)$bt** — Portable Version ohne Installation (entpacken und ${bt}TrafficTrace.exe${bt} als Administrator starten).",
@@ -185,13 +189,13 @@ jobs:
           $notesPath = "./release-assets/RELEASE_NOTES.md"
           $lines -join "`n" | Set-Content -Path $notesPath -Encoding utf8
 
-          gh release view "$tag" *> $null
+          gh release view "$tag" --repo "$repo" *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload "$tag" $setupFile.FullName $zipFile.FullName $sumsFile.FullName --clobber
+            gh release upload "$tag" $setupFile.FullName $zipFile.FullName $sumsFile.FullName --repo "$repo" --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release edit "$tag" --title "TrafficTrace $tag" --notes-file $notesPath
+            gh release edit "$tag" --repo "$repo" --title "TrafficTrace $tag" --notes-file $notesPath
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
-            gh release create "$tag" $setupFile.FullName $zipFile.FullName $sumsFile.FullName --title "TrafficTrace $tag" --notes-file $notesPath
+            gh release create "$tag" $setupFile.FullName $zipFile.FullName $sumsFile.FullName --repo "$repo" --title "TrafficTrace $tag" --notes-file $notesPath
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

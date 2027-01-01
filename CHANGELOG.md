@@ -3,7 +3,7 @@
 Alle wesentlichen Änderungen an **TrafficTrace** werden in dieser Datei dokumentiert.  
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und [Semantic Versioning](https://semver.org/).
 
-## [1.1.0] — 2027-01-01
+## [1.1.0] — 2027-01-02
 
 ### Sicherheit
 - **Browserstart sicher de-elevated (`Services/WindowLauncher.cs`):** Läuft TrafficTrace mit Administratorrechten, werden sowohl Edge-/Chrome-App-Fenster (`--app`) als auch der Standardbrowser-Fallback ausschließlich über das verifizierte, nicht erhöhte Win32-Token der interaktiven Desktop-Shell (`GetShellWindow`, Sitzungs-, `TokenElevation`- und Medium-Integrity-Prüfung, `DuplicateTokenEx`, `CreateEnvironmentBlock`, `CreateProcessWithTokenW`) gestartet. Kein unsicherer Fallback auf einen erhöhten `Process.Start()`-Aufruf; strikte URL- und lokale `.exe`-Pfadvalidierung (lehnt UNC-, relative und manipulierte Pfade ab).
