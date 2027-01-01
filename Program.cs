@@ -26,10 +26,17 @@ bool isAdmin = IsRunningAsAdministrator();
 string exePath = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "TrafficTrace.exe");
 
 string? customDb = GetArgValue(args, "--db");
-string? urlsArg = GetArgValue(args, "--urls") ?? Environment.GetEnvironmentVariable("ASPNETCORE_URLS");
-string? portArg = GetArgValue(args, "--port");
-var listenPort = int.TryParse(portArg, out var parsedPort) && parsedPort is > 0 and < 65536 ? parsedPort : 5180;
-var listenUrl = !string.IsNullOrWhiteSpace(urlsArg) ? urlsArg.Split(';')[0].Trim() : $"http://localhost:{listenPort}";
+
+// Vorab-Prüfung aller CLI- und Umgebungs-Bindungsquellen (strikte Loopback-Bindung)
+var preBinding = NetworkBindingGuard.ValidateAndResolve(args);
+if (!preBinding.IsValid)
+{
+    Console.Error.WriteLine($"[TrafficTrace Sicherheitsfehler] {preBinding.ErrorMessage}");
+    Environment.Exit(1);
+    return;
+}
+
+var listenUrl = preBinding.PrimaryListenUrl;
 
 if (cmdUninstallCleanup)
 {
@@ -58,6 +65,17 @@ var builder = WebApplication.CreateBuilder(new WebApplicationOptions
     ContentRootPath = resolvedContentRoot,
     WebRootPath = Path.Combine(resolvedContentRoot, "wwwroot")
 });
+
+// Vollständige Prüfung inkl. IConfiguration (appsettings*.json / Kestrel:Endpoints / Umgebungsvariablen)
+var binding = NetworkBindingGuard.ValidateAndResolve(args, configuration: builder.Configuration);
+if (!binding.IsValid)
+{
+    Console.Error.WriteLine($"[TrafficTrace Sicherheitsfehler] {binding.ErrorMessage}");
+    Environment.Exit(1);
+    return;
+}
+
+listenUrl = binding.PrimaryListenUrl;
 
 bool isMock = forceMock || !isAdmin;
 
@@ -103,7 +121,10 @@ var appConfig = new AppConfig(
     ExecutablePath: exePath
 );
 
-builder.WebHost.UseUrls(!string.IsNullOrWhiteSpace(urlsArg) ? urlsArg : listenUrl);
+if (!binding.HasOnlyKestrelEndpoints)
+{
+    builder.WebHost.UseUrls(binding.ListenUrls.ToArray());
+}
 
 builder.Services.ConfigureHttpJsonOptions(options =>
 {
@@ -162,11 +183,6 @@ if (isMock)
 //    b) Cross-Origin- und CSRF-Schutz (X-TrafficTrace: 1) für alle zustandsverändernden /api/*-Endpunkte
 // =========================================================
 string? configuredListenHost = Uri.TryCreate(listenUrl, UriKind.Absolute, out var parsedListenUri) ? parsedListenUri.Host : null;
-bool isLoopbackBinding = configuredListenHost is null
-    || configuredListenHost.Equals("localhost", StringComparison.OrdinalIgnoreCase)
-    || configuredListenHost.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase)
-    || configuredListenHost.Equals("::1", StringComparison.OrdinalIgnoreCase)
-    || configuredListenHost.Equals("[::1]", StringComparison.OrdinalIgnoreCase);
 
 app.Use(async (ctx, next) =>
 {
@@ -178,7 +194,7 @@ app.Use(async (ctx, next) =>
     }
 
     var remoteIp = ctx.Connection.RemoteIpAddress;
-    if (isLoopbackBinding && remoteIp is not null && !IPAddress.IsLoopback(remoteIp))
+    if (remoteIp is not null && !IPAddress.IsLoopback(remoteIp))
     {
         ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
         await ctx.Response.WriteAsJsonAsync(new { error = "Zugriff nur über Loopback zulässig." });
@@ -191,7 +207,7 @@ app.Use(async (ctx, next) =>
          HttpMethods.IsPut(ctx.Request.Method) ||
          HttpMethods.IsPatch(ctx.Request.Method)))
     {
-        if (isLoopbackBinding && remoteIp is not null && !IPAddress.IsLoopback(remoteIp))
+        if (remoteIp is not null && !IPAddress.IsLoopback(remoteIp))
         {
             ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
             await ctx.Response.WriteAsJsonAsync(new { error = "Zugriff nur über Loopback zulässig." });
@@ -214,11 +230,11 @@ app.Use(async (ctx, next) =>
         }
 
         if (ctx.Request.Headers.TryGetValue("Origin", out var originVal) &&
-            Uri.TryCreate(originVal.ToString(), UriKind.Absolute, out var originUri) &&
-            !HostSecurityGuard.IsAllowedHostHeader(originUri.Host, configuredListenHost))
+            !string.IsNullOrWhiteSpace(originVal.ToString()) &&
+            !HostSecurityGuard.IsAllowedOriginHeader(originVal.ToString(), configuredListenHost))
         {
             ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
-            await ctx.Response.WriteAsJsonAsync(new { error = "Fremde Origin blockiert." });
+            await ctx.Response.WriteAsJsonAsync(new { error = "Fremde oder ungültige Origin blockiert." });
             return;
         }
     }
@@ -303,7 +319,8 @@ app.MapGet("/api/settings", (SettingsService settings, AutostartService autostar
         ShowSpeedOverlay: settings.ShowSpeedOverlay,
         OpenInAppWindow: settings.OpenInAppWindow,
         IdleMinutesThreshold: settings.IdleMinutesThreshold,
-        UploadAlertMb: settings.UploadAlertMb
+        UploadAlertMb: settings.UploadAlertMb,
+        EnableReverseDns: settings.EnableReverseDns
     ));
 });
 
@@ -319,7 +336,8 @@ app.MapPost("/api/settings", (UpdateSettingsRequest req, SettingsService setting
         req.ShowSpeedOverlay,
         req.OpenInAppWindow,
         req.IdleMinutesThreshold,
-        req.UploadAlertMb);
+        req.UploadAlertMb,
+        req.EnableReverseDns);
     var budget = database.ComputeBudgetStatus(settings, aggregator.GetPendingRows());
     return Results.Ok(new
     {
@@ -330,6 +348,7 @@ app.MapPost("/api/settings", (UpdateSettingsRequest req, SettingsService setting
         openInAppWindow = settings.OpenInAppWindow,
         idleMinutesThreshold = settings.IdleMinutesThreshold,
         uploadAlertMb = settings.UploadAlertMb,
+        enableReverseDns = settings.EnableReverseDns,
         budget
     });
 });
@@ -441,22 +460,15 @@ app.MapPost("/api/database/restore", async (
         return Results.BadRequest(new { success = false, message = "Backup-Datei überschreitet das Limit von 250 MB." });
     }
 
-    using var ms = new MemoryStream();
-    var buffer = new byte[64 * 1024];
-    long totalRead = 0;
-    int read;
-    while ((read = await ctx.Request.Body.ReadAsync(buffer, ct)) > 0)
+    // Kestrel-Standardlimit (~28,6 MB) für diesen Endpunkt auf 250 MB anheben; strikte Begrenzung erfolgt im Stream
+    var bodySizeFeature = ctx.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>();
+    if (bodySizeFeature is { IsReadOnly: false })
     {
-        totalRead += read;
-        if (totalRead > maxRestoreBytes)
-        {
-            return Results.BadRequest(new { success = false, message = "Backup-Datei überschreitet das Limit von 250 MB." });
-        }
-        ms.Write(buffer, 0, read);
+        bodySizeFeature.MaxRequestBodySize = maxRestoreBytes + 1024;
     }
 
     aggregator.FlushNow(notifyNewApps: false);
-    var (ok, message) = database.RestoreFromBackupBytes(ms.GetBuffer().AsSpan(0, (int)ms.Length));
+    var (ok, message) = await database.RestoreFromBackupStreamAsync(ctx.Request.Body, maxRestoreBytes, ct);
     if (!ok)
     {
         return Results.BadRequest(new { success = false, message });
@@ -1174,6 +1186,28 @@ internal static class HostSecurityGuard
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Prüft einen HTTP-Origin-Header fail-closed: lehnt "null", ungültige URIs, Nicht-HTTP(S)-Schemata
+    /// sowie fremde Hosts ab und erlaubt ausschließlich lokale Loopback-Origins.
+    /// </summary>
+    public static bool IsAllowedOriginHeader(string? rawOriginHeader, string? configuredListenHost = null)
+    {
+        if (string.IsNullOrWhiteSpace(rawOriginHeader)) return false;
+
+        var trimmed = rawOriginHeader.Trim();
+        if (trimmed.Equals("null", StringComparison.OrdinalIgnoreCase)) return false;
+
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var originUri)) return false;
+
+        if (!string.Equals(originUri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(originUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return IsAllowedHostHeader(originUri.Host, configuredListenHost);
     }
 }
 

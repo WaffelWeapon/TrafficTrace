@@ -1,11 +1,11 @@
 <!DOCTYPE html>
-<html lang="de" data-ui-version="10">
+<html lang="de" data-ui-version="11">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>TrafficTrace — Lokaler Netzwerk-Monitor</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-  <link rel="stylesheet" href="/css/styles.css?v=10" />
+  <link rel="stylesheet" href="/css/styles.css?v=11" />
   <script>
     // Gespeichertes Farbschema vor dem ersten Rendern anwenden, um ein Hell/Dunkel-Aufflackern zu vermeiden
     (function () {
@@ -599,7 +599,7 @@
         <div class="modal-title-col">
           <div class="inspector-name-row">
             <h3 id="settings-title" class="modal-title">Einstellungen &amp; Datenbank</h3>
-            <span id="settings-version-badge" class="count-badge">v1.0.0</span>
+            <span id="settings-version-badge" class="count-badge">v1.1.0</span>
           </div>
           <p class="modal-desc">Autostart, Filterregeln, Ignorierliste und SQLite-Wartung</p>
         </div>
@@ -624,6 +624,14 @@
               <div class="setting-hint">Zeigt auch lokale mDNS/SSDP-Adressen (224.x / 239.x / fe80::) an.</div>
             </div>
             <input type="checkbox" id="set-multicast" class="switch-input" />
+          </label>
+
+          <label class="setting-toggle-row">
+            <div>
+              <div class="setting-name">Reverse-DNS-Auflösung (PTR)</div>
+              <div class="setting-hint">Fragt bei unbekannten IPs den Windows-DNS-Resolver nach Hostnamen (lokaler DNS-Cache &amp; ETW bleiben aktiv).</div>
+            </div>
+            <input type="checkbox" id="set-reverse-dns" class="switch-input" checked />
           </label>
 
           <label class="setting-toggle-row">
@@ -772,6 +780,6 @@
 
   <script src="/lib/d3.v7.min.js"></script>
   <script src="/lib/d3-sankey.min.js"></script>
-  <script src="/js/app.js?v=10"></script>
+  <script src="/js/app.js?v=11"></script>
 </body>
 </html>

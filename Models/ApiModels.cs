@@ -9,7 +9,7 @@ namespace TrafficTrace.Models;
 public static class UiContract
 {
     /// <summary>Fortlaufende Vertrags-Version, die exakt mit data-ui-version in index.html übereinstimmen muss.</summary>
-    public const int Version = 10;
+    public const int Version = 11;
 
     /// <summary>Anwendungs-Version (SemVer), dynamisch aus den Assembly-Metadaten (inkl. -p:Version) gelesen.</summary>
     public static readonly string AppVersion = ResolveAppVersion();
@@ -24,7 +24,7 @@ public static class UiContract
             var plusIdx = info.IndexOf('+');
             return plusIdx > 0 ? info[..plusIdx] : info;
         }
-        return typeof(UiContract).Assembly.GetName().Version?.ToString(3) ?? "1.0.0";
+        return typeof(UiContract).Assembly.GetName().Version?.ToString(3) ?? "1.1.0";
     }
 }
 
@@ -128,7 +128,7 @@ public sealed record StatusResponse(
     long ServerTime,
     BudgetStatusDto Budget,
     int UiVersion = UiContract.Version,
-    string AppVersion = "1.0.0"
+    string AppVersion = "1.1.0"
 );
 
 /// <summary>Anfrage zum Aktivieren oder Deaktivieren des Windows-Aufgabenplanungs-Autostarts.</summary>
@@ -160,7 +160,8 @@ public sealed record UpdateSettingsRequest(
     bool? ShowSpeedOverlay = null,
     bool? OpenInAppWindow = null,
     int? IdleMinutesThreshold = null,
-    int? UploadAlertMb = null
+    int? UploadAlertMb = null,
+    bool? EnableReverseDns = null
 );
 
 /// <summary>Eintrag der Ignorierliste (Kind: "app" oder "host").</summary>
@@ -222,7 +223,8 @@ public sealed record SettingsResponse(
     bool ShowSpeedOverlay = false,
     bool OpenInAppWindow = false,
     int IdleMinutesThreshold = 10,
-    int UploadAlertMb = 0
+    int UploadAlertMb = 0,
+    bool EnableReverseDns = true
 );
 
 /// <summary>Antwort nach dem Löschen historischer Traffic-Einträge.</summary>

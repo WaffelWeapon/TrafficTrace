@@ -23,6 +23,7 @@ public sealed class SettingsService
     private const string KeyOpenInAppWindow = "open_app_window";
     private const string KeyIdleThresholdMin = "idle_threshold_min";
     private const string KeyUploadAlertMb = "upload_alert_mb";
+    private const string KeyEnableReverseDns = "enable_reverse_dns";
 
     private sealed record SettingsSnapshot(
         bool ShowMulticast,
@@ -37,6 +38,7 @@ public sealed class SettingsService
         bool OpenInAppWindow,
         int IdleMinutesThreshold,
         int UploadAlertMb,
+        bool EnableReverseDns,
         ImmutableHashSet<string> IgnoredApps,
         ImmutableHashSet<string> IgnoredHosts,
         ImmutableDictionary<string, string> HostAliases
@@ -57,10 +59,14 @@ public sealed class SettingsService
         OpenInAppWindow: false,
         IdleMinutesThreshold: 10,
         UploadAlertMb: 0,
+        EnableReverseDns: true,
         IgnoredApps: ImmutableHashSet<string>.Empty.WithComparer(StringComparer.OrdinalIgnoreCase),
         IgnoredHosts: ImmutableHashSet<string>.Empty.WithComparer(StringComparer.OrdinalIgnoreCase),
         HostAliases: ImmutableDictionary<string, string>.Empty.WithComparers(StringComparer.OrdinalIgnoreCase)
     );
+
+    /// <summary>Wird ausgelöst, sobald die Reverse-DNS-Einstellung (PTR) zur Laufzeit umgeschaltet wird.</summary>
+    public event Action<bool>? ReverseDnsChanged;
 
     public SettingsService(TrafficDatabase db)
     {
@@ -79,6 +85,7 @@ public sealed class SettingsService
     public bool OpenInAppWindow => _snapshot.OpenInAppWindow;
     public int IdleMinutesThreshold => _snapshot.IdleMinutesThreshold;
     public int UploadAlertMb => _snapshot.UploadAlertMb;
+    public bool EnableReverseDns => _snapshot.EnableReverseDns;
     public ImmutableHashSet<string> IgnoredApps => _snapshot.IgnoredApps;
     public ImmutableHashSet<string> IgnoredHosts => _snapshot.IgnoredHosts;
     public ImmutableDictionary<string, string> HostAliases => _snapshot.HostAliases;
@@ -133,6 +140,8 @@ public sealed class SettingsService
                                 && int.TryParse(uam, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedUam)
                 ? Math.Clamp(parsedUam, 0, 100_000)
                 : 0;
+            bool enableReverseDns = !settings.TryGetValue(KeyEnableReverseDns, out var erd)
+                                    || !bool.TryParse(erd, out var parsedErd) || parsedErd;
 
             var apps = ImmutableHashSet.CreateBuilder<string>(StringComparer.OrdinalIgnoreCase);
             var hosts = ImmutableHashSet.CreateBuilder<string>(StringComparer.OrdinalIgnoreCase);
@@ -167,6 +176,7 @@ public sealed class SettingsService
                 openAppWindow,
                 idleThresholdMin,
                 uploadAlertMb,
+                enableReverseDns,
                 apps.ToImmutable(),
                 hosts.ToImmutable(),
                 aliasBuilder.ToImmutable()
@@ -283,8 +293,12 @@ public sealed class SettingsService
         bool? showSpeedOverlay = null,
         bool? openInAppWindow = null,
         int? idleMinutesThreshold = null,
-        int? uploadAlertMb = null)
+        int? uploadAlertMb = null,
+        bool? enableReverseDns = null)
     {
+        bool reverseDnsToggled = false;
+        bool newEnableReverseDnsValue;
+
         lock (_sync)
         {
             var cur = _snapshot;
@@ -308,6 +322,8 @@ public sealed class SettingsService
             var newUploadAlert = uploadAlertMb.HasValue
                 ? Math.Clamp(uploadAlertMb.Value, 0, 100_000)
                 : cur.UploadAlertMb;
+            newEnableReverseDnsValue = enableReverseDns ?? cur.EnableReverseDns;
+            reverseDnsToggled = newEnableReverseDnsValue != cur.EnableReverseDns;
 
             if (showMulticast.HasValue)
                 _db.SaveSetting(KeyShowMulticast, newShowMulticast ? "true" : "false");
@@ -329,6 +345,8 @@ public sealed class SettingsService
                 _db.SaveSetting(KeyIdleThresholdMin, newIdleThreshold.ToString(CultureInfo.InvariantCulture));
             if (uploadAlertMb.HasValue)
                 _db.SaveSetting(KeyUploadAlertMb, newUploadAlert.ToString(CultureInfo.InvariantCulture));
+            if (enableReverseDns.HasValue)
+                _db.SaveSetting(KeyEnableReverseDns, newEnableReverseDnsValue ? "true" : "false");
 
             _snapshot = cur with
             {
@@ -341,8 +359,14 @@ public sealed class SettingsService
                 ShowSpeedOverlay = newSpeedOverlay,
                 OpenInAppWindow = newOpenAppWindow,
                 IdleMinutesThreshold = newIdleThreshold,
-                UploadAlertMb = newUploadAlert
+                UploadAlertMb = newUploadAlert,
+                EnableReverseDns = newEnableReverseDnsValue
             };
+        }
+
+        if (reverseDnsToggled)
+        {
+            try { ReverseDnsChanged?.Invoke(newEnableReverseDnsValue); } catch { }
         }
     }
 
