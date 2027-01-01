@@ -128,6 +128,12 @@ public sealed partial class TrafficDatabase
                 CREATE INDEX IF NOT EXISTS idx_traffic_hour_host_nc
                     ON traffic_hour (host COLLATE NOCASE, ts_hour);
 
+                -- Redundante Alt-Indizes ohne COLLATE NOCASE aus älteren Ständen automatisch bereinigen
+                DROP INDEX IF EXISTS idx_traffic_minute_app;
+                DROP INDEX IF EXISTS idx_traffic_minute_host;
+                DROP INDEX IF EXISTS idx_traffic_hour_app;
+                DROP INDEX IF EXISTS idx_traffic_hour_host;
+
                 CREATE TABLE IF NOT EXISTS app_metadata (
                     app_name      TEXT PRIMARY KEY COLLATE NOCASE,
                     app_path      TEXT NOT NULL DEFAULT '',

@@ -1,3 +1,4 @@
+using System.Buffers;
 using Microsoft.Data.Sqlite;
 using TrafficTrace.Models;
 using TrafficTrace.Services;
@@ -158,6 +159,34 @@ public sealed partial class TrafficDatabase
                 return 0;
             }
 
+            // Vor der Verdichtung sicherstellen, dass vorhandene .exe-Pfade alter Minutenzeilen in app_metadata gesichert sind
+            using (var metaSyncCmd = conn.CreateCommand())
+            {
+                metaSyncCmd.Transaction = tx;
+                metaSyncCmd.CommandText = """
+                    INSERT INTO app_metadata (app_name, app_path, friendly_name, first_seen, last_seen)
+                    SELECT
+                        app_name,
+                        MAX(app_path) AS app_path,
+                        app_name AS friendly_name,
+                        MIN(ts_minute) AS first_seen,
+                        MAX(ts_minute) AS last_seen
+                    FROM traffic_minute
+                    WHERE ts_minute < $cutoff AND app_path <> ''
+                    GROUP BY app_name
+                    ON CONFLICT(app_name) DO UPDATE SET
+                        app_path   = CASE WHEN app_metadata.app_path = '' THEN excluded.app_path ELSE app_metadata.app_path END,
+                        first_seen = CASE
+                            WHEN app_metadata.first_seen <= 0 THEN excluded.first_seen
+                            ELSE MIN(app_metadata.first_seen, excluded.first_seen)
+                        END,
+                        last_seen  = MAX(app_metadata.last_seen, excluded.last_seen);
+                    """;
+                metaSyncCmd.Parameters.AddWithValue("$cutoff", cutoffHour);
+                metaSyncCmd.ExecuteNonQuery();
+            }
+
+            // app_path wird in traffic_hour bewusst leer ('') gespeichert (Schema bleibt kompatibel; Auflösung über app_metadata)
             using var insertCmd = conn.CreateCommand();
             insertCmd.Transaction = tx;
             insertCmd.CommandText = """
@@ -165,7 +194,7 @@ public sealed partial class TrafficDatabase
                 SELECT
                     (ts_minute / 3600) * 3600 AS ts_hour,
                     app_name,
-                    MAX(app_path) AS app_path,
+                    '' AS app_path,
                     host,
                     SUM(bytes_in) AS bytes_in,
                     SUM(bytes_out) AS bytes_out,
@@ -177,7 +206,7 @@ public sealed partial class TrafficDatabase
                     bytes_in  = traffic_hour.bytes_in  + excluded.bytes_in,
                     bytes_out = traffic_hour.bytes_out + excluded.bytes_out,
                     is_local  = MAX(traffic_hour.is_local, excluded.is_local),
-                    app_path  = CASE WHEN excluded.app_path <> '' THEN excluded.app_path ELSE traffic_hour.app_path END;
+                    app_path  = '';
                 """;
             insertCmd.Parameters.AddWithValue("$cutoff", cutoffHour);
             insertCmd.ExecuteNonQuery();
@@ -300,8 +329,90 @@ public sealed partial class TrafficDatabase
     private static readonly byte[] SqliteMagicHeader = "SQLite format 3\0"u8.ToArray();
 
     /// <summary>
-    /// Validiert eine hochgeladene Backup-Datei (SQLite-Header, PRAGMA quick_check und Pflicht-Tabellen),
-    /// sichert die aktuelle Datenbank als .pre_restore.bak und spielt das Backup atomar ein.
+    /// Streamt eine hochgeladene Backup-Datei ohne RAM-Pufferung direkt in eine temporäre Staging-Datei
+    /// (inkrementelles Größenlimit, SQLite-Header-Frühprüfung, PRAGMA quick_check, Schema-Validierung),
+    /// sichert die Live-Datenbank als .pre_restore.bak und spielt das Backup transaktional ein.
+    /// </summary>
+    public async Task<(bool Success, string Message)> RestoreFromBackupStreamAsync(
+        Stream sourceStream,
+        long maxBytes = 250L * 1024 * 1024,
+        CancellationToken ct = default)
+    {
+        var stagingPath = Path.Combine(Path.GetTempPath(), $"traffictrace_restore_{Guid.NewGuid():N}.db");
+        var buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        var headerBuf = new byte[SqliteMagicHeader.Length];
+        int headerFilled = 0;
+        bool headerVerified = false;
+        long totalRead = 0;
+
+        try
+        {
+            await using (var fs = new FileStream(
+                stagingPath,
+                FileMode.CreateNew,
+                FileAccess.Write,
+                FileShare.None,
+                bufferSize: 64 * 1024,
+                options: FileOptions.Asynchronous | FileOptions.SequentialScan))
+            {
+                int read;
+                while ((read = await sourceStream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct)) > 0)
+                {
+                    totalRead += read;
+                    if (totalRead > maxBytes)
+                    {
+                        return (false, "Backup-Datei überschreitet das Limit von 250 MB.");
+                    }
+
+                    if (!headerVerified)
+                    {
+                        int need = SqliteMagicHeader.Length - headerFilled;
+                        int take = Math.Min(need, read);
+                        Buffer.BlockCopy(buffer, 0, headerBuf, headerFilled, take);
+                        headerFilled += take;
+
+                        if (headerFilled == SqliteMagicHeader.Length)
+                        {
+                            if (!headerBuf.AsSpan().SequenceEqual(SqliteMagicHeader))
+                            {
+                                return (false, "Ungültiges Dateiformat (keine SQLite-Datenbank).");
+                            }
+                            headerVerified = true;
+                        }
+                    }
+
+                    await fs.WriteAsync(buffer.AsMemory(0, read), ct);
+                }
+
+                await fs.FlushAsync(ct);
+            }
+
+            if (totalRead < 100 || !headerVerified)
+            {
+                return (false, "Ungültiges Dateiformat (keine SQLite-Datenbank).");
+            }
+
+            return RestoreFromValidatedStagingFile(stagingPath, totalRead);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "SQLite-Backup-Stream-Wiederherstellung fehlgeschlagen.");
+            return (false, $"Wiederherstellung fehlgeschlagen: {ex.Message}");
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+            CleanupStagingFiles(stagingPath);
+        }
+    }
+
+    /// <summary>
+    /// Validiert eine im Speicher vorliegende Backup-Datei (SQLite-Header, PRAGMA quick_check und Pflicht-Tabellen),
+    /// sichert die aktuelle Datenbank als .pre_restore.bak und spielt das Backup transaktional ein.
     /// </summary>
     public (bool Success, string Message) RestoreFromBackupBytes(ReadOnlySpan<byte> data)
     {
@@ -313,116 +424,13 @@ public sealed partial class TrafficDatabase
         var stagingPath = Path.Combine(Path.GetTempPath(), $"traffictrace_restore_{Guid.NewGuid():N}.db");
         try
         {
-            File.WriteAllBytes(stagingPath, data.ToArray());
-
-            var stagingCs = new SqliteConnectionStringBuilder
+            using (var fs = new FileStream(stagingPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                DataSource = stagingPath,
-                Mode = SqliteOpenMode.ReadOnly,
-                Pooling = false
-            }.ToString();
-
-            using (var checkConn = new SqliteConnection(stagingCs))
-            {
-                checkConn.Open();
-                using (var qc = checkConn.CreateCommand())
-                {
-                    qc.CommandText = "PRAGMA quick_check;";
-                    var qcRes = qc.ExecuteScalar() as string;
-                    if (!string.Equals(qcRes, "ok", StringComparison.OrdinalIgnoreCase))
-                    {
-                        return (false, "SQLite-Integritätsprüfung fehlgeschlagen.");
-                    }
-                }
-                using (var tbl = checkConn.CreateCommand())
-                {
-                    tbl.CommandText = "SELECT COUNT(1) FROM sqlite_master WHERE type='table' AND name='traffic_minute';";
-                    if (Convert.ToInt64(tbl.ExecuteScalar() ?? 0L) == 0)
-                    {
-                        return (false, "Die Datei ist kein gültiges TrafficTrace-Backup (Tabelle traffic_minute fehlt).");
-                    }
-                }
-                using (var cols = checkConn.CreateCommand())
-                {
-                    cols.CommandText = "PRAGMA table_info(traffic_minute);";
-                    var colNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    using var r = cols.ExecuteReader();
-                    while (r.Read()) colNames.Add(r.GetString(1));
-
-                    string[] requiredCols = ["ts_minute", "app_name", "host", "bytes_in", "bytes_out"];
-                    foreach (var req in requiredCols)
-                    {
-                        if (!colNames.Contains(req))
-                        {
-                            return (false, $"Ungültiges TrafficTrace-Backup (Pflichtspalte '{req}' in traffic_minute fehlt).");
-                        }
-                    }
-                }
+                fs.Write(data);
+                fs.Flush();
             }
 
-            lock (_writeLock)
-            {
-                // Aktuelles WAL-Journal vor der Sicherheitskopie vollständig in die Hauptdatei schreiben
-                try
-                {
-                    if (File.Exists(_databasePath))
-                    {
-                        using (var preConn = OpenConnection())
-                        using (var chk = preConn.CreateCommand())
-                        {
-                            chk.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
-                            chk.ExecuteNonQuery();
-                        }
-                    }
-                }
-                catch { }
-
-                SqliteConnection.ClearAllPools();
-
-                try
-                {
-                    if (File.Exists(_databasePath))
-                    {
-                        File.Copy(_databasePath, _databasePath + ".pre_restore.bak", overwrite: true);
-                    }
-                }
-                catch { }
-
-                var liveCs = new SqliteConnectionStringBuilder
-                {
-                    DataSource = _databasePath,
-                    Mode = SqliteOpenMode.ReadWriteCreate,
-                    Pooling = false
-                }.ToString();
-
-                using (var stagingConn = new SqliteConnection(stagingCs))
-                using (var liveConn = new SqliteConnection(liveCs))
-                {
-                    stagingConn.Open();
-                    liveConn.Open();
-                    using (var busy = liveConn.CreateCommand())
-                    {
-                        busy.CommandText = "PRAGMA busy_timeout = 5000;";
-                        busy.ExecuteNonQuery();
-                    }
-                    stagingConn.BackupDatabase(liveConn);
-                    using var post = liveConn.CreateCommand();
-                    post.CommandText = "PRAGMA journal_mode = WAL; PRAGMA wal_checkpoint(TRUNCATE);";
-                    post.ExecuteNonQuery();
-                }
-
-                SqliteConnection.ClearAllPools();
-                _knownApps.Clear();
-                lock (_summaryCacheLock) _summaryCache.Clear();
-                lock (_sparklineCacheLock) _sparklineCache.Clear();
-                lock (_budgetCacheLock) _budgetCacheVersion = -1;
-                Interlocked.Increment(ref _writeVersion);
-            }
-
-            // Schema-Initialisierung und Migrationen erneut ausführen, falls das Backup aus einer älteren Version stammt
-            Initialize();
-            _logger.LogInformation("SQLite-Backup erfolgreich wiederhergestellt ({Bytes} Bytes).", data.Length);
-            return (true, "Backup erfolgreich wiederhergestellt.");
+            return RestoreFromValidatedStagingFile(stagingPath, data.Length);
         }
         catch (Exception ex)
         {
@@ -431,7 +439,157 @@ public sealed partial class TrafficDatabase
         }
         finally
         {
-            try { if (File.Exists(stagingPath)) File.Delete(stagingPath); } catch { }
+            CleanupStagingFiles(stagingPath);
+        }
+    }
+
+    private (bool Success, string Message) RestoreFromValidatedStagingFile(string stagingPath, long byteLength)
+    {
+        var stagingCs = new SqliteConnectionStringBuilder
+        {
+            DataSource = stagingPath,
+            Mode = SqliteOpenMode.ReadOnly,
+            Pooling = false
+        }.ToString();
+
+        using (var checkConn = new SqliteConnection(stagingCs))
+        {
+            checkConn.Open();
+            using (var qc = checkConn.CreateCommand())
+            {
+                qc.CommandText = "PRAGMA quick_check;";
+                var qcRes = qc.ExecuteScalar() as string;
+                if (!string.Equals(qcRes, "ok", StringComparison.OrdinalIgnoreCase))
+                {
+                    return (false, "SQLite-Integritätsprüfung fehlgeschlagen.");
+                }
+            }
+            using (var tbl = checkConn.CreateCommand())
+            {
+                tbl.CommandText = "SELECT COUNT(1) FROM sqlite_master WHERE type='table' AND name='traffic_minute';";
+                if (Convert.ToInt64(tbl.ExecuteScalar() ?? 0L) == 0)
+                {
+                    return (false, "Die Datei ist kein gültiges TrafficTrace-Backup (Tabelle traffic_minute fehlt).");
+                }
+            }
+            using (var cols = checkConn.CreateCommand())
+            {
+                cols.CommandText = "PRAGMA table_info(traffic_minute);";
+                var colNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                using var r = cols.ExecuteReader();
+                while (r.Read()) colNames.Add(r.GetString(1));
+
+                string[] requiredCols = ["ts_minute", "app_name", "host", "bytes_in", "bytes_out"];
+                foreach (var req in requiredCols)
+                {
+                    if (!colNames.Contains(req))
+                    {
+                        return (false, $"Ungültiges TrafficTrace-Backup (Pflichtspalte '{req}' in traffic_minute fehlt).");
+                    }
+                }
+            }
+            using (var hourTbl = checkConn.CreateCommand())
+            {
+                hourTbl.CommandText = "SELECT COUNT(1) FROM sqlite_master WHERE type='table' AND name='traffic_hour';";
+                if (Convert.ToInt64(hourTbl.ExecuteScalar() ?? 0L) > 0)
+                {
+                    using var hCols = checkConn.CreateCommand();
+                    hCols.CommandText = "PRAGMA table_info(traffic_hour);";
+                    var hColNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    using var hr = hCols.ExecuteReader();
+                    while (hr.Read()) hColNames.Add(hr.GetString(1));
+
+                    string[] reqHourCols = ["ts_hour", "app_name", "host", "bytes_in", "bytes_out"];
+                    foreach (var req in reqHourCols)
+                    {
+                        if (!hColNames.Contains(req))
+                        {
+                            return (false, $"Ungültiges TrafficTrace-Backup (Pflichtspalte '{req}' in traffic_hour fehlt).");
+                        }
+                    }
+                }
+            }
+        }
+
+        lock (_writeLock)
+        {
+            // Aktuelles WAL-Journal vor der Sicherheitskopie vollständig in die Hauptdatei schreiben
+            try
+            {
+                if (File.Exists(_databasePath))
+                {
+                    using (var preConn = OpenConnection())
+                    using (var chk = preConn.CreateCommand())
+                    {
+                        chk.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+                        chk.ExecuteNonQuery();
+                    }
+                }
+            }
+            catch { }
+
+            SqliteConnection.ClearAllPools();
+
+            try
+            {
+                if (File.Exists(_databasePath) && GetFileLengthSafe(_databasePath) > 0)
+                {
+                    File.Copy(_databasePath, _databasePath + ".pre_restore.bak", overwrite: true);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Sicherheitskopie .pre_restore.bak konnte vor dem Restore nicht geschrieben werden.");
+                return (false, $"Sicherheitskopie (.pre_restore.bak) vor dem Restore fehlgeschlagen: {ex.Message}");
+            }
+
+            var liveCs = new SqliteConnectionStringBuilder
+            {
+                DataSource = _databasePath,
+                Mode = SqliteOpenMode.ReadWriteCreate,
+                Pooling = false
+            }.ToString();
+
+            using (var stagingConn = new SqliteConnection(stagingCs))
+            using (var liveConn = new SqliteConnection(liveCs))
+            {
+                stagingConn.Open();
+                liveConn.Open();
+                using (var busy = liveConn.CreateCommand())
+                {
+                    busy.CommandText = "PRAGMA busy_timeout = 5000;";
+                    busy.ExecuteNonQuery();
+                }
+                stagingConn.BackupDatabase(liveConn);
+                using var post = liveConn.CreateCommand();
+                post.CommandText = "PRAGMA journal_mode = WAL; PRAGMA wal_checkpoint(TRUNCATE);";
+                post.ExecuteNonQuery();
+            }
+
+            SqliteConnection.ClearAllPools();
+            _knownApps.Clear();
+            lock (_summaryCacheLock) _summaryCache.Clear();
+            lock (_sparklineCacheLock) _sparklineCache.Clear();
+            lock (_budgetCacheLock) _budgetCacheVersion = -1;
+            Interlocked.Increment(ref _writeVersion);
+        }
+
+        // Schema-Initialisierung und Migrationen erneut ausführen, falls das Backup aus einer älteren Version stammt
+        Initialize();
+        _logger.LogInformation("SQLite-Backup erfolgreich wiederhergestellt ({Bytes} Bytes).", byteLength);
+        return (true, "Backup erfolgreich wiederhergestellt.");
+    }
+
+    private static void CleanupStagingFiles(string stagingPath)
+    {
+        foreach (var suffix in new[] { "", "-wal", "-shm" })
+        {
+            var path = stagingPath + suffix;
+            try
+            {
+                if (File.Exists(path)) File.Delete(path);
+            }
+            catch { }
         }
     }
 

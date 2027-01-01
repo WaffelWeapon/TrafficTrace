@@ -3,7 +3,7 @@
 
   // Zero-Stale-Cache-Guard: Falls der Browser eine ältere gecachte index.html zusammen mit neuerer app.js
   // ausgeliefert hat, einmalig mit Cache-Busting neu laden, damit Event-Handler und Layout zusammenpassen.
-  const JS_UI_VERSION = 10;
+  const JS_UI_VERSION = 11;
   const htmlUiVersion = parseInt(document.documentElement.getAttribute('data-ui-version') || '0', 10);
   if (htmlUiVersion !== JS_UI_VERSION) {
     try {
@@ -261,6 +261,7 @@
     settingsVersionBadge: document.getElementById('settings-version-badge'),
     setAutostart: document.getElementById('set-autostart'),
     setMulticast: document.getElementById('set-multicast'),
+    setReverseDns: document.getElementById('set-reverse-dns'),
     setNotifyNew: document.getElementById('set-notify-new'),
     setTrayFlyout: document.getElementById('set-tray-flyout'),
     setSpeedOverlay: document.getElementById('set-speed-overlay'),
@@ -3424,7 +3425,11 @@
 
       el.setAutostart.checked = Boolean(data.autostartEnabled);
       el.setMulticast.checked = Boolean(data.showMulticast);
+      if (el.setReverseDns) el.setReverseDns.checked = data.enableReverseDns !== false;
       el.setNotifyNew.checked = Boolean(data.notifyNewApps);
+      if (el.settingsVersionBadge && state.status && state.status.appVersion) {
+        el.settingsVersionBadge.textContent = `v${state.status.appVersion}`;
+      }
       if (el.setTrayFlyout) el.setTrayFlyout.checked = data.trayLeftClickFlyout !== false;
       if (el.setSpeedOverlay) el.setSpeedOverlay.checked = Boolean(data.showSpeedOverlay);
       if (el.setAppWindow) el.setAppWindow.checked = Boolean(data.openInAppWindow);
@@ -4068,6 +4073,17 @@
       saveTogglePreference(el.setMulticast, { showMulticast: onVal }, onVal ? 'Multicast / Link-Local wird erfasst.' : 'Multicast / Link-Local ausgeblendet.');
     });
 
+    on(el.setReverseDns, 'change', () => {
+      const onVal = el.setReverseDns.checked;
+      saveTogglePreference(
+        el.setReverseDns,
+        { enableReverseDns: onVal },
+        onVal
+          ? 'Reverse-DNS-Auflösung (PTR) aktiviert.'
+          : 'Reverse-DNS-Auflösung (PTR) deaktiviert (nur passiver DNS-Cache & ETW).'
+      );
+    });
+
     on(el.setNotifyNew, 'change', () => {
       const onVal = el.setNotifyNew.checked;
       saveTogglePreference(el.setNotifyNew, { notifyNewApps: onVal }, onVal ? 'Tray-Hinweis bei neuen Apps aktiviert.' : 'Tray-Hinweis bei neuen Apps deaktiviert.');
@@ -4160,6 +4176,11 @@
     on(el.dbRestoreInput, 'change', async () => {
       const file = el.dbRestoreInput.files && el.dbRestoreInput.files[0];
       if (!file) return;
+      if (file.size > 250 * 1024 * 1024) {
+        showToast('Backup-Datei überschreitet das Limit von 250 MB.');
+        el.dbRestoreInput.value = '';
+        return;
+      }
       if (!window.confirm(`Backup „${file.name}“ (${formatBytes(file.size)}) wirklich importieren?\n\nDie aktuelle Datenbank wird vorher automatisch als .pre_restore.bak gesichert.`)) {
         el.dbRestoreInput.value = '';
         return;
@@ -4168,14 +4189,13 @@
       el.dbRestoreBtn.disabled = true;
       el.dbRestoreBtn.textContent = 'Importiere…';
       try {
-        const buf = await file.arrayBuffer();
         const res = await fetch('/api/database/restore', {
           method: 'POST',
           headers: {
             'X-TrafficTrace': '1',
             'Content-Type': 'application/octet-stream'
           },
-          body: buf
+          body: file
         });
         const data = await res.json().catch(() => ({ success: false, message: 'Unerwartete Serverantwort.' }));
         if (res.ok && data.success) {

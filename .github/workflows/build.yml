@@ -9,18 +9,20 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-and-test:
     runs-on: windows-latest
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup .NET 10 SDK
-        uses: actions/setup-dotnet@v6
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
 
@@ -28,6 +30,36 @@ jobs:
         run: |
           dotnet restore TrafficTrace.csproj
           dotnet restore tests/TrafficTrace.Tests/TrafficTrace.Tests.csproj
+
+      - name: Check NuGet packages for known vulnerabilities (direct & transitive)
+        shell: pwsh
+        run: |
+          $projects = @('TrafficTrace.csproj', 'tests/TrafficTrace.Tests/TrafficTrace.Tests.csproj')
+          foreach ($proj in $projects) {
+            Write-Host "Prüfe NuGet-Sicherheitslücken für $proj ..." -ForegroundColor Cyan
+            dotnet list $proj package --vulnerable --include-transitive --no-restore
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $rawJson = dotnet list $proj package --vulnerable --include-transitive --no-restore --format json --output-version 1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $report = $rawJson | ConvertFrom-Json
+            $found = @()
+            foreach ($p in @($report.projects)) {
+              foreach ($fw in @($p.frameworks)) {
+                foreach ($pkg in @($fw.topLevelPackages) + @($fw.transitivePackages)) {
+                  if ($null -ne $pkg -and $null -ne $pkg.vulnerabilities -and @($pkg.vulnerabilities).Count -gt 0) {
+                    $severities = (@($pkg.vulnerabilities) | ForEach-Object { $_.severity }) -join '/'
+                    $found += "$($pkg.id)@$($pkg.resolvedVersion) [$severities]"
+                  }
+                }
+              }
+            }
+            if ($found.Count -gt 0) {
+              Write-Error "Bekannte Sicherheitslücken in NuGet-Abhängigkeiten ($proj): $($found -join ', ')"
+              exit 1
+            }
+          }
 
       - name: Build Release (warnings as errors)
         run: |
@@ -40,8 +72,8 @@ jobs:
       - name: Resolve version & publish self-contained win-x64 release
         shell: pwsh
         run: |
-          $rawTag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "v1.0.0-ci-$($env:GITHUB_SHA.Substring(0, 7))" }
-          $appVer = if ($env:GITHUB_REF_TYPE -eq 'tag') { $rawTag.TrimStart('v') } else { "1.0.0" }
+          $rawTag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "v1.1.0-ci-$($env:GITHUB_SHA.Substring(0, 7))" }
+          $appVer = if ($env:GITHUB_REF_TYPE -eq 'tag') { $rawTag.TrimStart('v') } else { "1.1.0" }
           "RELEASE_TAG=$rawTag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "APP_VERSION=$appVer" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
@@ -89,7 +121,7 @@ jobs:
           $lines | Out-File -FilePath "./publish/SHA256SUMS.txt" -Encoding ascii
 
       - name: Upload Release artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: TrafficTrace-win-x64-release
           path: |
@@ -98,35 +130,72 @@ jobs:
             ./publish/SHA256SUMS.txt
           retention-days: 14
 
-      - name: Publish GitHub Release on v* tag
-        if: startsWith(github.ref, 'refs/tags/v')
+  release:
+    needs: build-and-test
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download Release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: TrafficTrace-win-x64-release
+          path: ./release-assets
+
+      - name: Verify checksums & publish GitHub Release on v* tag
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
+          $tag = $env:RELEASE_TAG
+          $repo = $env:GITHUB_REPOSITORY
+          $setupFile = Get-ChildItem -Path "./release-assets" -Recurse -File -Filter "TrafficTrace-Setup-*.exe" | Select-Object -First 1
+          $zipFile = Get-ChildItem -Path "./release-assets" -Recurse -File -Filter "TrafficTrace-*-portable.zip" | Select-Object -First 1
+          $sumsFile = Get-ChildItem -Path "./release-assets" -Recurse -File -Filter "SHA256SUMS.txt" | Select-Object -First 1
+          if (-not $setupFile -or -not $zipFile -or -not $sumsFile) {
+            throw "Erwartete Release-Artefakte in ./release-assets fehlen."
+          }
+
+          # Prüfsummen der heruntergeladenen Artefakte vor der Veröffentlichung verifizieren
+          $sumLines = Get-Content -LiteralPath $sumsFile.FullName
+          foreach ($artifact in @($setupFile, $zipFile)) {
+            $expected = ($sumLines | Where-Object { $_ -match ([regex]::Escape($artifact.Name)) } | Select-Object -First 1) -split '\s+' | Select-Object -First 1
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $artifact.FullName).Hash.ToLowerInvariant()
+            if ([string]::IsNullOrWhiteSpace($expected) -or $actual -ne $expected.ToLowerInvariant()) {
+              throw "SHA-256-Abweichung für $($artifact.Name): erwartet '$expected', erhalten '$actual'"
+            }
+          }
+
           $bt = [char]96
           $lines = @(
-            "## TrafficTrace $($env:RELEASE_TAG) (Windows x64)",
+            "## TrafficTrace $tag (Windows x64)",
             "",
             "**Eigenständig lauffähig (Self-Contained):** Keine separate .NET-Installation auf dem Ziel-PC erforderlich.",
             "",
+            "Alle Neuerungen und Sicherheits-Details zu dieser Version stehen im [CHANGELOG.md](https://github.com/$repo/blob/$tag/CHANGELOG.md).",
+            "",
             "### Downloads",
-            "- **$bt$($env:SETUP_NAME)$bt** *(empfohlen)* — Windows-Setup-Installer (installiert nach ${bt}C:\Program Files\TrafficTrace${bt}, richtet auf Wunsch stillen Autostart mit ETW-Rechten ein, trennt SQLite-Daten update-sicher unter ${bt}%LocalAppData%\TrafficTrace\storage${bt}).",
-            "- **$bt$($env:ZIP_NAME)$bt** — Portable Version ohne Installation (entpacken und ${bt}TrafficTrace.exe${bt} als Administrator starten).",
+            "- **$bt$($setupFile.Name)$bt** *(empfohlen)* — Windows-Setup-Installer (installiert nach ${bt}C:\Program Files\TrafficTrace${bt}, richtet auf Wunsch stillen Autostart mit ETW-Rechten ein, trennt SQLite-Daten update-sicher unter ${bt}%LocalAppData%\TrafficTrace\storage${bt}).",
+            "- **$bt$($zipFile.Name)$bt** — Portable Version ohne Installation (entpacken und ${bt}TrafficTrace.exe${bt} als Administrator starten).",
             "- **${bt}SHA256SUMS.txt${bt}** — SHA-256-Prüfsummen beider Pakete.",
             "",
             "### Hinweis zu Windows SmartScreen",
             "Da kostenlose Open-Source-Releases ohne kommerzielles Code-Signing-Zertifikat gebaut werden, zeigt Windows beim ersten Start ggf. SmartScreen an — einfach **Weitere Informationen → Trotzdem ausführen** wählen."
           )
-          $lines -join "`n" | Set-Content -Path "./publish/RELEASE_NOTES.md" -Encoding utf8
-          $tag = "${{ github.ref_name }}"
-          gh release view "$tag" *> $null
+          $notesPath = "./release-assets/RELEASE_NOTES.md"
+          $lines -join "`n" | Set-Content -Path $notesPath -Encoding utf8
+
+          gh release view "$tag" --repo "$repo" *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload "$tag" "./publish/$($env:SETUP_NAME)" "./publish/$($env:ZIP_NAME)" "./publish/SHA256SUMS.txt" --clobber
+            gh release upload "$tag" $setupFile.FullName $zipFile.FullName $sumsFile.FullName --repo "$repo" --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release edit "$tag" --title "TrafficTrace $tag" --notes-file "./publish/RELEASE_NOTES.md"
+            gh release edit "$tag" --repo "$repo" --title "TrafficTrace $tag" --notes-file $notesPath
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
-            gh release create "$tag" "./publish/$($env:SETUP_NAME)" "./publish/$($env:ZIP_NAME)" "./publish/SHA256SUMS.txt" --title "TrafficTrace $tag" --notes-file "./publish/RELEASE_NOTES.md"
+            gh release create "$tag" $setupFile.FullName $zipFile.FullName $sumsFile.FullName --repo "$repo" --title "TrafficTrace $tag" --notes-file $notesPath
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

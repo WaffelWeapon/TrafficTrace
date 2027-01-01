@@ -65,6 +65,7 @@ public sealed class EtwTrafficCollector : BackgroundService
         RefreshLocalIps();
         NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
         _dnsCache.HostResolved += OnHostResolved;
+        _settings.ReverseDnsChanged += OnReverseDnsChanged;
 
         try
         {
@@ -97,6 +98,7 @@ public sealed class EtwTrafficCollector : BackgroundService
         }
         finally
         {
+            _settings.ReverseDnsChanged -= OnReverseDnsChanged;
             _dnsCache.HostResolved -= OnHostResolved;
             NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
             StopSessions();
@@ -256,7 +258,8 @@ public sealed class EtwTrafficCollector : BackgroundService
             }
             catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
             {
-                _logger.LogWarning(ex, "ETW DNS-Session ({Session}) unterbrochen; Reverse-DNS bleibt aktiv, Neustart folgt.", DnsSessionName);
+                var rdnsState = _settings.EnableReverseDns ? "Reverse-DNS (PTR) bleibt aktiv" : "Reverse-DNS (PTR) ist deaktiviert";
+                _logger.LogWarning(ex, "ETW DNS-Session ({Session}) unterbrochen ({State}); Neustart folgt.", DnsSessionName, rdnsState);
             }
             finally
             {
@@ -363,6 +366,15 @@ public sealed class EtwTrafficCollector : BackgroundService
         if (IPAddress.TryParse(rawIp, out var parsed))
         {
             _endpointCache.TryRemove(DnsCacheService.NormalizeIp(parsed), out _);
+        }
+    }
+
+    private void OnReverseDnsChanged(bool enabled)
+    {
+        // Bei Aktivierung von Reverse-DNS Endpoint-Cache-Generation erhöhen, damit rohe IP-Einträge neu aufgelöst werden
+        if (enabled)
+        {
+            Interlocked.Increment(ref _endpointGen);
         }
     }
 

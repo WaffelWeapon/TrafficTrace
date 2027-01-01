@@ -3,6 +3,23 @@
 Alle wesentlichen Änderungen an **TrafficTrace** werden in dieser Datei dokumentiert.  
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] — 2027-01-02
+
+### Sicherheit
+- **Browserstart sicher de-elevated (`Services/WindowLauncher.cs`):** Läuft TrafficTrace mit Administratorrechten, werden sowohl Edge-/Chrome-App-Fenster (`--app`) als auch der Standardbrowser-Fallback ausschließlich über das verifizierte, nicht erhöhte Win32-Token der interaktiven Desktop-Shell (`GetShellWindow`, Sitzungs-, `TokenElevation`- und Medium-Integrity-Prüfung, `DuplicateTokenEx`, `CreateEnvironmentBlock`, `CreateProcessWithTokenW`) gestartet. Kein unsicherer Fallback auf einen erhöhten `Process.Start()`-Aufruf; strikte URL- und lokale `.exe`-Pfadvalidierung (lehnt UNC-, relative und manipulierte Pfade ab).
+- **Gehärtete Kestrel-Loopback-Bindung (`Services/NetworkBindingGuard.cs`, `Program.cs`):** Validiert sämtliche Bindungsquellen (`--urls` inkl. Semikolon-Listen und Mehrfachangaben, `--port`, `ASPNETCORE_URLS`, `DOTNET_URLS`, `HTTP_PORTS`/`HTTPS_PORTS` sowie `Kestrel:Endpoints` aus `IConfiguration`) strikt auf `localhost`, `127.0.0.1` und `[::1]`. Wildcards (`0.0.0.0`, `*`, `+`, `[::]`), LAN-IPs und gemischte lokale/externe Konfigurationen werden vor dem Öffnen eines Sockets abgelehnt.
+- **GitHub-Actions-Härtung (`.github/workflows/build.yml`):** Globale Workflow-Rechte auf `contents: read` reduziert, Release-Veröffentlichung in einen eigenen `release`-Job (`contents: write`, ohne Repo-Checkout) ausgelagert, Actions auf verifizierte offizielle Commit-SHAs gepinnt und einen automatisierten NuGet-Vulnerability-Check (`dotnet list package --vulnerable --include-transitive --format json`) ergänzt.
+
+### Hinzugefügt
+- **Optionale Reverse-DNS-Auflösung (PTR):** Neue dauerhafte Einstellung in `SettingsService`, API (`/api/settings`) und Einstellungs-Modal (`UI v11`), um aktive PTR-Abfragen bei unbekannten IPs jederzeit zu deaktivieren, während lokale Cache-Quellen (OS-DNS-Cache mit `DNS_QUERY_NO_WIRE_QUERY`, SQLite-`dns_cache` und passives DNS-ETW) uneingeschränkt aktiv bleiben.
+- **Präzisere Dokumentation (`README.md`, `SECURITY.md`):** Klare Trennung zwischen fehlender Telemetrie, optionaler Reverse-DNS-Auflösung (PTR), Windows-eigenem Systemverkehr und normalem Anwendungsverkehr sowie Dokumentation der verbleibenden Grenze gegenüber anderen lokalen Prozessen desselben Benutzers.
+
+### Geändert & Optimiert
+- **Datenbank-Bereinigung & Streaming-Restore (`Data/TrafficDatabase*.cs`, `Program.cs`, `wwwroot/js/app.js`):**
+  - Automatische Migration (`DROP INDEX IF EXISTS`) entfernt die vier redundanten Alt-Indizes ohne `COLLATE NOCASE`.
+  - `CompactOldData()` speichert in `traffic_hour.app_path` künftig `''` (bei Beibehaltung der Spalte und zentraler Pfadauflösung über `app_metadata`).
+  - `/api/database/restore` streamt hochgeladene Backups direkt über einen 64-KB-Puffer in eine temporäre Staging-Datei ohne RAM-Pufferung im `MemoryStream` (inkrementelles 250-MB-Limit, Header-Frühprüfung, `PRAGMA quick_check`, Schema-Prüfung, `.pre_restore.bak` und zuverlässiges Aufräumen).
+
 ## [1.0.0] — 2026-12-31
 
 ### Hinzugefügt

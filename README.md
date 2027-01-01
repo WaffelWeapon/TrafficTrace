@@ -28,7 +28,7 @@ Ein schlanker, rein lokaler und ressourcenschonender Windows-Netzwerk-Monitor zu
 - **Windows ETW Collector (`TraceEvent`):**
   - Erfasst TCP & UDP (IPv4 & IPv6) über `KernelTraceEventParser.Keywords.NetworkTCPIP | Process` mit Loopback-Filter und umschaltbarem Multicast/Broadcast/Link-Local-Filter.
   - **`svchost.exe`-Dienstauflösung:** Ordnet Windows-Dienste (z. B. *Windows Update*, *Übermittlungsoptimierung*, *BITS*, *DNS-Client*) über den Service Control Manager sauber zu.
-  - **Dreistufige DNS-Auflösung:** Vorladung des Windows-DNS-Resolver-Caches (`dnsapi.dll`), persistenter SQLite-`dns_cache`, ETW `Microsoft-Windows-DNS-Client` sowie asynchrones Reverse-DNS inkl. nachträglichem Umschreiben im RAM-Puffer.
+  - **Dreistufige DNS-Auflösung:** Vorladung des lokalen Windows-DNS-Resolver-Caches (`dnsapi.dll` mit `DNS_QUERY_NO_WIRE_QUERY`), persistenter SQLite-`dns_cache`, passives ETW `Microsoft-Windows-DNS-Client` sowie optionale asynchrone **Reverse-DNS-Auflösung (PTR)** (in den Einstellungen jederzeit abschaltbar) inkl. nachträglichem Umschreiben im RAM-Puffer.
   - **Echte `.exe`-Icons:** Extrahiert Anwendungssymbole direkt über die Windows Shell (`SHGetFileInfoW`) und cached sie lokal.
 - **Hintergrund- & Upload-Wächter:**
   - **Abwesenheits-Traffic („Was lief, als ich weg war?“):** Erkennt Inaktivitäts-Zeiträume ohne Maus/Tastatur (`GetLastInputInfo`, Schwelle konfigurierbar) und ermöglicht per Uhr-Icon im Header den 1-Klick-Sprung in jeden Abwesenheits-Zeitraum.
@@ -72,9 +72,9 @@ Ein schlanker, rein lokaler und ressourcenschonender Windows-Netzwerk-Monitor zu
 ## Schnellstart
 
 ### 1. Einfachste Installation über GitHub Releases (empfohlen — kein .NET nötig)
-1. Unter **Releases** den fertigen Windows-Installer **`TrafficTrace-Setup-v1.0.0-win-x64.exe`** herunterladen und ausführen *(bei unsignierter Open-Source-`.exe` im SmartScreen „Weitere Informationen → Trotzdem ausführen“ wählen)*.
+1. Unter **Releases** den fertigen Windows-Installer **`TrafficTrace-Setup-v1.1.0-win-x64.exe`** (bzw. das jeweils aktuelle Release) herunterladen und ausführen *(bei unsignierter Open-Source-`.exe` im SmartScreen „Weitere Informationen → Trotzdem ausführen“ wählen)*.
 2. Der Assistent installiert TrafficTrace nach `C:\Program Files\TrafficTrace`, richtet auf Wunsch direkt den stillen Windows-Autostart mit ETW-Rechten ein und speichert deine SQLite-Historie update-sicher unter `%LocalAppData%\TrafficTrace\storage`.
-3. Alternativ steht im Release auch ein eigenständiges **`TrafficTrace-v1.0.0-win-x64-portable.zip`** ohne Installation bereit.
+3. Alternativ steht im Release auch ein eigenständiges **`TrafficTrace-v1.1.0-win-x64-portable.zip`** ohne Installation bereit.
 
 ### 2. Aus dem Quellcode im Demo-Modus testen (ohne Admin-Rechte)
 ```powershell
@@ -104,7 +104,7 @@ powershell -ExecutionPolicy Bypass -File .\publish-local.ps1 -StartAfterPublish
 | :--- | :--- |
 | `--mock` | Startet im Simulationsmodus mit 30 Tagen Demo-Historie (`storage/traffic_mock.db`) ohne Admin-Rechte. |
 | `--port <Port>` | Legt den lokalen HTTP-Port fest (Standard: `5180`). |
-| `--urls <URL>` | Überschreibt die komplette Kestrel-Bindungsadresse (Standard: `http://localhost:5180`). |
+| `--urls <URL>` | Überschreibt die Kestrel-Bindungsadresse(n) (Standard: `http://localhost:5180`; aus Sicherheitsgründen sind ausschließlich lokale Loopback-Adressen wie `localhost`, `127.0.0.1` oder `[::1]` zulässig). |
 | `--db <Pfad>` | Verwendet eine benutzerdefinierte SQLite-Datenbankdatei. |
 | `--headless` | Startet ohne System-Tray-Icon und ohne automatisches Browser-Öffnen (z. B. für Tests/Automatisierung). |
 | `--replace` | Beendet eine bereits auf dem Zielport laufende Instanz sauber und übernimmt sofort. |
@@ -145,7 +145,8 @@ TrafficTrace/
 │   ├── IdleAndAlertService.cs           # Abwesenheits-Tracking (GetLastInputInfo) & Upload-Spike-Wächter
 │   ├── IconExtractorService.cs          # Windows .exe-Icon-Extraktion & PNG-Cache
 │   ├── SettingsService.cs               # Einstellungen, Ignorierliste, Host-Aliase & Datenbudget
-│   ├── WindowLauncher.cs                # Standard-Browser & Edge/Chrome --app App-Fenster-Starter
+│   ├── WindowLauncher.cs                # De-elevated Browser- & Edge/Chrome --app App-Fenster-Starter (Win32-Token)
+│   ├── NetworkBindingGuard.cs           # Strikte Loopback-Validierung aller Kestrel-Bindungsquellen
 │   ├── TrayIconService.cs               # Windows System-Tray-Icon, Menü & Benachrichtigungen
 │   ├── TrayFlyoutForm.cs                # Kompaktes Taskleisten-Mini-Flyout
 │   ├── SpeedOverlayForm.cs              # Verschiebbares Always-on-Top Desktop-Speed-Widget
@@ -165,10 +166,14 @@ TrafficTrace/
 
 ## Datenschutz & Sicherheit
 
-- **100 % lokal & offline:** Keine Cloud-Anbindung, keine Telemetrie, keine externen CDNs — D3.js v7 und `d3-sankey` liegen lokal in `wwwroot/lib/`.
-- **Abgesicherte API:** Der Webserver bindet standardmäßig nur lokal (`localhost:5180`). Ein globaler **DNS-Rebinding-Schutz** prüft den HTTP-`Host`-Header und Loopback-Herkunft bei jeder Anfrage; alle schreibenden Endpunkte (`POST`/`DELETE`) prüfen zusätzlich `Sec-Fetch-Site`, `Origin` sowie den Pflicht-Header `X-TrafficTrace: 1` gegen Cross-Origin-Zugriffe fremder Websites.
-- **Saubere Datentrennung:** Alle Laufzeitdaten (SQLite-Datenbanken und extrahierte App-Icons) liegen isoliert in `%LocalAppData%\TrafficTrace\storage` (installiert) bzw. im ignorierten Ordner `storage/` (portabel).
-- Weitere Details sowie Hinweise zum Melden von Sicherheitslücken stehen in [SECURITY.md](SECURITY.md).
+Um transparent zu unterscheiden, welche Netzwerkaktivitäten tatsächlich von TrafficTrace ausgehen und welche nur beobachtet werden:
+
+- **Keine direkte Telemetrie & keine Cloud-Verbindungen:** TrafficTrace enthält weder Telemetrie, Analyse-Tracker noch automatische Update-Checks oder externe CDN-Aufrufe — alle Web-Assets inklusive D3.js v7 und `d3-sankey` liegen lokal in `wwwroot/lib/`.
+- **Optionale Reverse-DNS-Auflösung (PTR):** Als einzige von TrafficTrace selbst initiierte Netzwerkanfrage kann der Hintergrund-Resolver für unbekannte IP-Adressen PTR-Abfragen über den in Windows konfigurierten DNS-Server auslösen. Diese Funktion lässt sich in den Einstellungen unter **Reverse-DNS-Auflösung (PTR)** jederzeit deaktivieren; lokale Quellen (passives DNS-ETW, Windows-Resolver-Cache mit `DNS_QUERY_NO_WIRE_QUERY` und SQLite-`dns_cache`) bleiben auch dann vollständig aktiv.
+- **Windows-eigene Netzwerkaktivitäten & Verkehr anderer Anwendungen:** Verbindungen von Windows-Systemdiensten (z. B. DNS-Client, Windows Update, NCSI, SmartScreen/Defender) sowie der normale Datenverkehr anderer installierter Anwendungen stammen nicht von TrafficTrace, sondern werden lediglich passiv über Windows-ETW erfasst.
+- **Strikte Loopback-Bindung & sicherer Browserstart:** Alle Kestrel-Konfigurationsquellen (`--urls`, `ASPNETCORE_URLS`, `DOTNET_URLS`, `Kestrel:Endpoints`) werden beim Start zwingend auf reine Loopback-Adressen (`localhost`, `127.0.0.1`, `[::1]`) geprüft; Wildcards (`0.0.0.0`, `*`, `+`, `[::]`) und LAN-IPs werden abgelehnt. Läuft TrafficTrace erhöht als Administrator, startet es Browser-Fenster über das verifizierte nicht erhöhte Windows-Shell-Token (De-Elevation).
+- **Browser-Schutz & Datentrennung:** Ein globaler DNS-Rebinding-Schutz (`HostSecurityGuard`) sowie Loopback-, `Origin`-, `Sec-Fetch-Site`- und `X-TrafficTrace: 1`-Prüfungen schützen die lokale API gegen Cross-Origin-Zugriffe fremder Websites. Alle Laufzeitdaten liegen isoliert in `%LocalAppData%\TrafficTrace\storage` (installiert) bzw. `storage/` (portabel).
+- Weitere Details sowie die Abgrenzung des lokalen Sicherheitsmodells stehen in [SECURITY.md](SECURITY.md).
 
 ---
 

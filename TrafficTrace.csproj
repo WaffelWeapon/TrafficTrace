@@ -13,10 +13,10 @@
     <Authors>Waffel_Weapon</Authors>
     <Company>Waffel_Weapon</Company>
     <Copyright>Copyright (c) 2026 Waffel_Weapon</Copyright>
-    <Description>Schlanker, rein lokaler Windows-Netzwerk-Monitor (ETW, SQLite WAL, System Tray, D3.js v7)</Description>
-    <Version>1.0.0</Version>
-    <AssemblyVersion>1.0.0.0</AssemblyVersion>
-    <FileVersion>1.0.0.0</FileVersion>
+    <Description>Schlanker lokaler Windows-Netzwerk-Monitor (ETW, SQLite WAL, System Tray, D3.js v7)</Description>
+    <Version>1.1.0</Version>
+    <AssemblyVersion>1.1.0.0</AssemblyVersion>
+    <FileVersion>1.1.0.0</FileVersion>
     <Deterministic>true</Deterministic>
     <ContinuousIntegrationBuild Condition="'$(Configuration)' == 'Release'">true</ContinuousIntegrationBuild>
     <ApplicationIcon>Resources\app.ico</ApplicationIcon>

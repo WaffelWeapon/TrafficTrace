@@ -23,14 +23,17 @@ public sealed class DnsCacheService : BackgroundService
     private sealed record CacheEntry(string Hostname, long ExpiresAtUnix, bool IsNegative);
 
     private readonly TrafficDatabase _db;
+    private readonly SettingsService _settings;
     private readonly ILogger<DnsCacheService> _logger;
+    private readonly Func<IPAddress, CancellationToken, Task<string?>>? _reverseLookupOverride;
+    private readonly bool _preloadOsCache;
     private readonly ConcurrentDictionary<IPAddress, CacheEntry> _cache = new();
     private readonly ConcurrentDictionary<IPAddress, byte> _inFlight = new();
     private readonly ConcurrentDictionary<string, (string Host, long UpdatedAt)> _pendingPersist = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly Channel<IPAddress> _reverseQueue = Channel.CreateBounded<IPAddress>(new BoundedChannelOptions(2048)
     {
-        FullMode = BoundedChannelFullMode.DropOldest,
+        FullMode = BoundedChannelFullMode.Wait,
         SingleReader = true,
         SingleWriter = false
     });
@@ -40,10 +43,51 @@ public sealed class DnsCacheService : BackgroundService
     /// </summary>
     public event Action<string, string>? HostResolved;
 
-    public DnsCacheService(TrafficDatabase db, ILogger<DnsCacheService> logger)
+    public DnsCacheService(TrafficDatabase db, SettingsService settings, ILogger<DnsCacheService> logger)
+        : this(db, settings, logger, reverseLookupOverride: null, preloadOsCache: true)
+    {
+    }
+
+    /// <summary>Interner Konstruktor für deterministische Offline-Tests der Reverse-DNS-Steuerung.</summary>
+    internal DnsCacheService(
+        TrafficDatabase db,
+        SettingsService settings,
+        ILogger<DnsCacheService> logger,
+        Func<IPAddress, CancellationToken, Task<string?>>? reverseLookupOverride,
+        bool preloadOsCache = false)
     {
         _db = db;
+        _settings = settings;
         _logger = logger;
+        _reverseLookupOverride = reverseLookupOverride;
+        _preloadOsCache = preloadOsCache;
+        _settings.ReverseDnsChanged += OnReverseDnsChanged;
+    }
+
+    public override void Dispose()
+    {
+        _settings.ReverseDnsChanged -= OnReverseDnsChanged;
+        base.Dispose();
+    }
+
+    private void OnReverseDnsChanged(bool enabled)
+    {
+        // Beim Aktivieren vorhandene negative Platzhalter sofort verwerfen, damit PTR-Lookups unmittelbar greifen
+        if (enabled)
+        {
+            ClearNegativeEntries();
+        }
+    }
+
+    private void ClearNegativeEntries()
+    {
+        foreach (var kv in _cache)
+        {
+            if (kv.Value.IsNegative)
+            {
+                _cache.TryRemove(kv.Key, out _);
+            }
+        }
     }
 
     /// <summary>
@@ -82,19 +126,30 @@ public sealed class DnsCacheService : BackgroundService
 
     /// <summary>
     /// Löst eine Ziel-IP synchron aus dem RAM-Cache auf; bei einem Miss wird der IP-String zurückgegeben
-    /// und eine asynchrone Reverse-DNS-Abfrage in die Hintergrund-Warteschlange eingereiht.
+    /// und — sofern Reverse-DNS-Auflösung (PTR) aktiviert ist — eine asynchrone Abfrage eingereiht.
     /// </summary>
     public string ResolveHost(IPAddress ip)
     {
         var normalized = NormalizeIp(ip);
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
-        if (_cache.TryGetValue(normalized, out var entry))
+        if (_cache.TryGetValue(normalized, out var entry) && entry.ExpiresAtUnix > now)
         {
-            if (entry.ExpiresAtUnix > now)
+            if (!entry.IsNegative)
             {
                 return entry.Hostname;
             }
+
+            if (_settings.EnableReverseDns)
+            {
+                return entry.Hostname;
+            }
+        }
+
+        // Bei deaktivierter Reverse-DNS-Auflösung keinerlei PTR-Lookup einreihen (nur passiver Cache/ETW)
+        if (!_settings.EnableReverseDns)
+        {
+            return normalized.ToString();
         }
 
         var ipStr = entry is { IsNegative: true } ? entry.Hostname : normalized.ToString();
@@ -102,7 +157,10 @@ public sealed class DnsCacheService : BackgroundService
 
         if (_inFlight.TryAdd(normalized, 0))
         {
-            _reverseQueue.Writer.TryWrite(normalized);
+            if (!_reverseQueue.Writer.TryWrite(normalized))
+            {
+                _inFlight.TryRemove(normalized, out _);
+            }
         }
 
         return ipStr;
@@ -159,7 +217,10 @@ public sealed class DnsCacheService : BackgroundService
         await Task.Run(() =>
         {
             LoadPersistentDnsCache();
-            PreloadWindowsResolverCache();
+            if (_preloadOsCache)
+            {
+                PreloadWindowsResolverCache();
+            }
         }, stoppingToken);
 
         // 2. Reverse-DNS-Worker und periodischen SQLite-Persistenz-Flush parallel ausführen
@@ -375,6 +436,12 @@ public sealed class DnsCacheService : BackgroundService
 
     private async Task LookupReverseDnsAsync(IPAddress ip, CancellationToken stoppingToken)
     {
+        // Zweite Absicherung direkt vor der PTR-Abfrage, falls Reverse-DNS kurz nach dem Einreihen deaktiviert wurde
+        if (!_settings.EnableReverseDns)
+        {
+            return;
+        }
+
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         if (_cache.TryGetValue(ip, out var existing) && !existing.IsNegative && existing.ExpiresAtUnix > now)
         {
@@ -386,8 +453,24 @@ public sealed class DnsCacheService : BackgroundService
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(2));
 
-            var hostEntry = await Dns.GetHostEntryAsync(ip.ToString(), timeoutCts.Token);
-            var resolved = hostEntry.HostName?.Trim().TrimEnd('.').ToLowerInvariant();
+            string? rawResolved;
+            if (_reverseLookupOverride is not null)
+            {
+                rawResolved = await _reverseLookupOverride(ip, timeoutCts.Token);
+            }
+            else
+            {
+                var hostEntry = await Dns.GetHostEntryAsync(ip.ToString(), timeoutCts.Token);
+                rawResolved = hostEntry.HostName;
+            }
+
+            // Falls Reverse-DNS während des laufenden Lookups deaktiviert wurde, Ergebnis verwerfen
+            if (!_settings.EnableReverseDns)
+            {
+                return;
+            }
+
+            var resolved = rawResolved?.Trim().TrimEnd('.').ToLowerInvariant();
             if (!string.IsNullOrWhiteSpace(resolved) && !IPAddress.TryParse(resolved, out _))
             {
                 StoreResolvedMapping(ip, resolved, now, now + 6 * 3600, notifyUpgrade: true);
